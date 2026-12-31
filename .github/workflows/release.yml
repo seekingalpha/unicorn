@@ -1,0 +1,116 @@
+# Builds an installable unicorn gem from an upstream commit, publishes it in
+# the gem source on the `gems` branch, and attaches it to a GitHub release.
+# The source is used in a Gemfile like this:
+#
+#   source 'https://raw.githubusercontent.com/<owner>/<repo>/gems' do
+#     gem 'unicorn'
+#   end
+#
+# Upstream generates the HTTP parser (with Ragel) and `lib/unicorn/version.rb`
+# when it releases, and has not released since 6.1.0, so neither its git
+# repository nor a fork of it can be installed by Bundler as is.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Upstream commit, branch or tag to build
+        required: true
+        default: master
+
+permissions:
+  contents: write # push to the `gems` branch and create the release
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: https://yhbt.net/unicorn.git
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ruby
+
+      - name: Install tools
+        run: |
+          sudo apt-get update && sudo apt-get install --yes ragel
+          gem install --no-document rubygems-generate_index
+
+      - name: Check out upstream
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          git clone --quiet "$UPSTREAM" unicorn
+          git -C unicorn checkout --quiet --detach "$REF"
+
+      - name: Build the gem
+        id: build
+        working-directory: unicorn
+        run: |
+          # v6.1.0-68-g<sha> becomes 6.1.0.68: commits since the release, so
+          # each later upstream commit gets a higher version. A version with
+          # letters, like the 6.1.0.68.g<sha> of upstream's GIT-VERSION-GEN,
+          # would be a prerelease.
+          version=$(git describe --tags --match 'v*' HEAD | sed -E 's/^v//; s/-([0-9]+)-g[0-9a-f]+$/.\1/')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+          # What upstream's GNUmakefile generates for a release, without the
+          # documentation, which needs further tools.
+          (cd ext/unicorn_http && ragel unicorn_http.rl -C -G2 -o unicorn_http.c)
+          echo "Unicorn::Const::UNICORN_VERSION = '$version'" > lib/unicorn/version.rb
+          # The gemspec packages the files listed here, rather than `git ls-files`.
+          { git ls-files; echo ext/unicorn_http/unicorn_http.c; echo lib/unicorn/version.rb; } | LC_ALL=C sort > .manifest
+
+          VERSION="$version" gem build unicorn.gemspec
+          gem specification "unicorn-$version.gem" files | grep --quiet unicorn_http.c
+
+      - uses: actions/checkout@v4
+        with:
+          path: source
+
+      - name: Publish to the gem source
+        working-directory: source
+        env:
+          VERSION: ${{ steps.build.outputs.version }}
+          SHA: ${{ steps.build.outputs.sha }}
+        run: |
+          if git ls-remote --exit-code --heads origin gems > /dev/null; then
+            git fetch --quiet origin gems
+            git switch --quiet gems
+          else
+            git switch --quiet --orphan gems
+          fi
+
+          # A published gem must never change: lockfiles record its checksum.
+          if [ -e "gems/unicorn-$VERSION.gem" ]; then
+            echo "::error::unicorn $VERSION is already published"
+            exit 1
+          fi
+          mkdir -p gems
+          cp "../unicorn/unicorn-$VERSION.gem" gems/
+          gem generate_index --directory .
+
+          git add --all
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898299+github-actions[bot]@users.noreply.github.com' \
+              commit --quiet --message "Publish unicorn $VERSION" \
+              --message "Built from upstream commit $SHA of $UPSTREAM"
+          git push --quiet origin gems
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.build.outputs.version }}
+          SHA: ${{ steps.build.outputs.sha }}
+        run: |
+          gh release create "v$VERSION" "unicorn/unicorn-$VERSION.gem" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "unicorn $VERSION" \
+            --notes "Built from upstream commit $SHA of $UPSTREAM"
